@@ -9,6 +9,7 @@ import java.util.ListIterator;
 import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.stream.Collectors;
 import org.janelia.saalfeldlab.n5.ByteArrayDataBlock;
 import org.janelia.saalfeldlab.n5.DataBlock;
@@ -304,13 +305,19 @@ public class DefaultDatasetAccess<T> implements DatasetAccess<T> {
 
 		final Region region = new Region(min, size, grid);
 
+		// Unsharded: one task per chunk, as before. Sharded: shards are processed on the
+		// calling thread and the executor parallelizes the chunk encodes *inside* each shard.
+		// Submitting both levels to one bounded pool could deadlock (shard tasks blocking on
+		// chunk tasks that never get a thread), so only one level is ever submitted.
+		final boolean sharded = grid.numLevels() > 1;
+		final List<Future<?>> futures = new ArrayList<>();
 		for (long[] key : Region.gridPositions(region.minPos().key(), region.maxPos().key())) {
-			exec.submit(() -> {
+			final Runnable writeKey = () -> {
 				final NestedPosition pos = grid.nestedPosition(key, grid.numLevels() - 1);
 				final boolean nestedWriteFully = writeFully || region.fullyContains(pos);
 				final ReadData modifiedData;
 				try (final VolatileReadData existingData = nestedWriteFully ? null : pva.get(key)) {
-					modifiedData = writeRegionRecursive(existingData, region, chunkSupplier, pos);
+					modifiedData = writeRegionRecursive(existingData, region, chunkSupplier, pos, sharded ? exec : null);
 					// Here, we are about to write the shard data, but with the new block modified.
 					// Need to make sure that the read operations happen now before pva.set acquires a write lock
 					if (existingData != null && modifiedData != null) {
@@ -318,8 +325,14 @@ public class DefaultDatasetAccess<T> implements DatasetAccess<T> {
 					}
 				}
 				pva.set(key, modifiedData);
-			});
+			};
+			if (sharded)
+				writeKey.run();
+			else
+				futures.add(exec.submit(writeKey));
 		}
+		for (final Future<?> f : futures)
+			f.get();
 	}
 
 	private ReadData writeRegionRecursive(
@@ -327,6 +340,21 @@ public class DefaultDatasetAccess<T> implements DatasetAccess<T> {
 			final Region region,
 			final DataBlockSupplier<T> chunkSupplier,
 			final NestedPosition position
+	) {
+		return writeRegionRecursive(existingReadData, region, chunkSupplier, position, null);
+	}
+
+	/**
+	 * @param exec if non-null, the chunks (level 0 elements) of each level-1 shard are
+	 *        supplied, encoded and materialized in parallel on this executor. Higher
+	 *        levels recurse on the calling thread.
+	 */
+	private ReadData writeRegionRecursive(
+			final ReadData existingReadData, // may be null
+			final Region region,
+			final DataBlockSupplier<T> chunkSupplier,
+			final NestedPosition position,
+			final ExecutorService exec
 	) {
 		final boolean writeFully = existingReadData == null;
 		final int level = position.level();
@@ -362,12 +390,38 @@ public class DefaultDatasetAccess<T> implements DatasetAccess<T> {
 			final BlockCodec<RawShard> codec = (BlockCodec<RawShard>) codecs[level];
 			final long[] gridPos = position.absolute(level);
 			final RawShard shard = getRawShard(existingReadData, codec, gridPos, level);
-			for (NestedPosition pos : region.containedNestedPositions(position)) {
-				final boolean nestedWriteFully = writeFully || region.fullyContains(pos);
-				final long[] elementPos = pos.relative();
-				final ReadData existingElementData = nestedWriteFully ? null : shard.getElementData(elementPos);
-				final ReadData modifiedElementData = writeRegionRecursive(existingElementData, region, chunkSupplier, pos);
-				shard.setElementData(modifiedElementData, elementPos);
+			if (exec != null && level == 1) {
+				// codec.encode(chunk) is lazy; materialize() on the worker is what moves the
+				// compression off the calling thread. RawShard is mutated here only.
+				final List<NestedPosition> positions = new ArrayList<>();
+				final List<Future<ReadData>> encoded = new ArrayList<>();
+				for (NestedPosition pos : region.containedNestedPositions(position)) {
+					final boolean nestedWriteFully = writeFully || region.fullyContains(pos);
+					final ReadData existingElementData = nestedWriteFully ? null : shard.getElementData(pos.relative());
+					positions.add(pos);
+					encoded.add(exec.submit(() -> {
+						final ReadData d = writeRegionRecursive(existingElementData, region, chunkSupplier, pos, null);
+						return d == null ? null : d.materialize();
+					}));
+				}
+				try {
+					for (int i = 0; i < positions.size(); i++)
+						shard.setElementData(encoded.get(i).get(), positions.get(i).relative());
+				} catch (final InterruptedException e) {
+					Thread.currentThread().interrupt();
+					throw new N5IOException("interrupted while encoding shard " + java.util.Arrays.toString(gridPos), e);
+				} catch (final ExecutionException e) {
+					final Throwable c = e.getCause();
+					throw c instanceof N5Exception ? (N5Exception) c : new N5IOException("failed to encode chunk of shard " + java.util.Arrays.toString(gridPos), c);
+				}
+			} else {
+				for (NestedPosition pos : region.containedNestedPositions(position)) {
+					final boolean nestedWriteFully = writeFully || region.fullyContains(pos);
+					final long[] elementPos = pos.relative();
+					final ReadData existingElementData = nestedWriteFully ? null : shard.getElementData(elementPos);
+					final ReadData modifiedElementData = writeRegionRecursive(existingElementData, region, chunkSupplier, pos, exec);
+					shard.setElementData(modifiedElementData, elementPos);
+				}
 			}
 
 			// do not write empty shards
